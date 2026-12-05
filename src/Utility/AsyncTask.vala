@@ -37,8 +37,8 @@ public abstract class AsyncTask : GLib.Object{
 	private DataInputStream dis_err = null;
 	protected DataOutputStream dos_log = null;
 
-	private bool stdout_is_open = false;
-	private bool stderr_is_open = false;
+	private Thread<void> stdout_thread = null;
+	private Thread<void> stderr_thread = null;
 
 	protected Pid child_pid = 0;
 	private int input_fd = -1;
@@ -62,6 +62,8 @@ public abstract class AsyncTask : GLib.Object{
 	public double percent = 0.0;
 	public int64 prg_count = 0;
 	public int64 prg_count_total = 0;
+
+	public bool io_nice = true; // renice child processes to IDlE PRIO
 
 	// signals
 	public signal void stdout_line_read(string line);
@@ -112,7 +114,7 @@ public abstract class AsyncTask : GLib.Object{
 	}
 
 	protected abstract string build_script();
-	
+
 	protected virtual bool begin() {
 		status = AppStatus.RUNNING;
 		
@@ -131,20 +133,27 @@ public abstract class AsyncTask : GLib.Object{
 			timer = new GLib.Timer();
 			timer.start();
 
+			GLib.SpawnChildSetupFunc? childsetup = null;
+
+			if(this.io_nice) {
+				// change io prio of process, right before it execs
+				childsetup = () => TeeJee.ProcessHelper.ioprio_set(0, IoPrio.prioValue(IoPrio.PrioClass.IDLE, 0));
+			}
+
 			// execute script file
 			Process.spawn_async_with_pipes(
 			    working_dir, // working dir
 			    spawn_args,  // argv
 			    spawn_env,   // environment
 			    SpawnFlags.SEARCH_PATH,
-			    null,        // child_setup
+			    childsetup,        // child_setup
 			    out child_pid,
 			    out input_fd,
 			    out output_fd,
 			    out error_fd);
 
 			log_debug("AsyncTask: child_pid: %d".printf(child_pid));
-			
+
 			// create stream readers
 			UnixOutputStream uos_in = new UnixOutputStream(input_fd, true);
 			UnixInputStream uis_out = new UnixInputStream(output_fd, true);
@@ -157,7 +166,7 @@ public abstract class AsyncTask : GLib.Object{
 
 			try {
 				//start thread for reading output stream
-				new Thread<void>.try ("async-task-stdout-reader", read_stdout);
+				stdout_thread = new Thread<void>.try ("async-task-stdout-reader", read_stdout);
 			} catch (GLib.Error e) {
 				log_error ("AsyncTask.begin():create_thread:read_stdout()");
 				log_error (e.message);
@@ -165,17 +174,27 @@ public abstract class AsyncTask : GLib.Object{
 
 			try {
 				//start thread for reading error stream
-				new Thread<void>.try ("async-task-stderr-reader", read_stderr);
+				stderr_thread = new Thread<void>.try ("async-task-stderr-reader", read_stderr);
 			} catch (GLib.Error e) {
 				log_error ("AsyncTask.begin():create_thread:read_stderr()");
 				log_error (e.message);
+			}
+
+			try {
+				// finish only after both readers have released their streams
+				new Thread<void>.try ("async-task-finish-waiter", wait_and_finish);
+			} catch (GLib.Error e) {
+				log_error ("AsyncTask.begin():create_thread:wait_and_finish()");
+				log_error (e.message);
+				wait_and_finish();
 			}
 		}
 		catch (Error e) {
 			log_error ("AsyncTask.begin()");
 			log_error(e.message);
 			has_started = false;
-			//status = AppStatus.FINISHED;
+			exit_code = -1;
+			status = AppStatus.FINISHED;
 		}
 
 		return has_started;
@@ -183,8 +202,6 @@ public abstract class AsyncTask : GLib.Object{
 
 	private void read_stdout() {
 		try {
-			stdout_is_open = true;
-			
 			out_line = dis_out.read_line (null);
 			while (out_line != null) {
 				//log_msg("O: " + out_line);
@@ -194,10 +211,12 @@ public abstract class AsyncTask : GLib.Object{
 				}
 				out_line = dis_out.read_line (null); //read next
 			}
-
-			stdout_is_open = false;
-
-			// dispose stdout
+		}
+		catch (Error e) {
+			log_error ("AsyncTask.read_stdout()");
+			log_error (e.message);
+		}
+		finally {
 			try {
 				if (dis_out != null) {
 					dis_out.close();
@@ -205,22 +224,11 @@ public abstract class AsyncTask : GLib.Object{
 			}
 			catch (GLib.Error ignored) {}
 			dis_out = null;
-
-			// check if complete
-			if (!stdout_is_open && !stderr_is_open){
-				finish();
-			}
-		}
-		catch (Error e) {
-			log_error ("AsyncTask.read_stdout()");
-			log_error (e.message);
 		}
 	}
-	
+
 	private void read_stderr() {
 		try {
-			stderr_is_open = true;
-			
 			err_line = dis_err.read_line (null);
 			while (err_line != null) {
 				if (err_line.length > 0){
@@ -229,10 +237,12 @@ public abstract class AsyncTask : GLib.Object{
 				}
 				err_line = dis_err.read_line (null); //read next
 			}
-
-			stderr_is_open = false;
-
-			// dispose stderr
+		}
+		catch (Error e) {
+			log_error ("AsyncTask.read_stderr()");
+			log_error (e.message);
+		}
+		finally {
 			try {
 				if (dis_err != null) {
 					dis_err.close();
@@ -240,16 +250,21 @@ public abstract class AsyncTask : GLib.Object{
 			}
 			catch (GLib.Error ignored) {}
 			dis_err = null;
+		}
+	}
 
-			// check if complete
-			if (!stdout_is_open && !stderr_is_open){
-				finish();
-			}
+	// Joins both reader threads (so their streams are fully closed) and then runs
+	// finish() exactly once, from a single thread. See begin() for the rationale.
+	private void wait_and_finish() {
+		if (stdout_thread != null) {
+			stdout_thread.join();
+			stdout_thread = null;
 		}
-		catch (Error e) {
-			log_error ("AsyncTask.read_stderr()");
-			log_error (e.message);
+		if (stderr_thread != null) {
+			stderr_thread.join();
+			stderr_thread = null;
 		}
+		finish();
 	}
 
 	public void write_stdin(string line){
@@ -279,7 +294,6 @@ public abstract class AsyncTask : GLib.Object{
 	
 	private void finish(){
 		
-		// finish() gets called by 2 threads but should be executed only once
 		if (finish_called) { return; }
 		finish_called = true;
 		

@@ -240,7 +240,7 @@ namespace TeeJee.ProcessHelper{
 		script.append ("\n");
 		script.append ("%s\n".printf(commands));
 		script.append ("\n\nexitCode=$?\n");
-		script.append ("echo ${exitCode} > status\n");
+		script.append ("echo ${exitCode} 2>/dev/null > status\n");
 
 		if ((sh_path == null) || (sh_path.length == 0)){
 			sh_path = get_temp_file_path();
@@ -367,7 +367,9 @@ namespace TeeJee.ProcessHelper{
 
 	public Pid[] get_process_children (Pid parent_pid){
 
-		/* Returns the list of child processes owned by a given process */
+		/* Returns the list of child processes owned by a given process
+		   This does not contain grand children
+		*/
 
 		// no explicit check for the existence of /proc/ as this might be a time-of-check-time-of-use bug.
 		File procfs = File.new_for_path("/proc/");
@@ -489,5 +491,18 @@ namespace TeeJee.ProcessHelper{
 		/* Set low priority for process */
 
 		process_set_priority (procID, 5);
+	}
+
+	/*
+		Wrapper for the ioprio_set syscall (has no libc wrapper)
+		see: man 2 ioprio_set
+
+		pid may be 0 (self)
+		prio shall be constructed using IoPrio.prioValue
+		returns true on success
+		sets Posix.errno on error
+	 */
+	public static bool ioprio_set(Pid pid, int prio) {
+		return 0 == IoPrio.syscall(IoPrio.SYS_ioprio_set, IoPrio.IOPRIO_WHO_PROCESS, pid, prio);
 	}
 }
